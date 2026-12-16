@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "ZeehoDash"
 include(":app")
+include(":sim")
