@@ -25,7 +25,7 @@ class DashState {
 
     var speedKmh: Float = 0f
     var powerKw: Float = 0f
-    var gear: String = "X1"
+    var gear: String = "D"
     var batteryPercent: Int = 49
     var rangeKm: Int = 100
     var tripKm: Float = 0f
@@ -34,7 +34,7 @@ class DashState {
     var frontBar: String = "--"
     var rearBar: String = "--"
     var ambientTempC: Int = 20
-    var modeLabel: String = "赛道"
+    var modeLabel: String = "舒适"
     var timeText: String = "20:48"
     var readOnlyDemo: Boolean = true          // 演示数据标记（不影响绘制结构）
 
