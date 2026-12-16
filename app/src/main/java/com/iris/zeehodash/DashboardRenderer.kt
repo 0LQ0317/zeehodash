@@ -12,58 +12,57 @@ import android.graphics.Typeface
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * 自绘仪表盘（800×480 逻辑坐标，按 width/800、height/480 缩放铺满画布）。
+ * 小米 SU7 风格仪表（800×480 基准画布，按宽高缩放）。
  * 纯 android.graphics.* 实现，零第三方依赖。
+ *
+ * 设计语言：纯黑底、极细字重、超大车速、橙色强调；左侧车速与档位，
+ * 中央车辆 SR 可视化（贯穿式尾灯），右侧能量/电量/行程信息。
  */
 class DashboardRenderer {
 
-    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-    }
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
     }
-    private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+    }
+    private val maskPaint = Paint().apply { color = Color.BLACK; style = Paint.Style.FILL }
+
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val subtlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
     }
-    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.DEFAULT_BOLD
-    }
-    private val maskPaint = Paint().apply {
-        color = Color.BLACK
-        style = Paint.Style.FILL
-    }
-    private val edgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-    }
-    private val ambientPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-    }
-
     private val rect = RectF()
     private val path = Path()
 
-    private var edgeShader: LinearGradient? = null
-    private var ambientShader: RadialGradient? = null
-    private var ambientShaderFor: DashState.Ambient? = null
+    // 字体缓存
+    private val typeLight = Typeface.create("sans-serif-light", Typeface.NORMAL)
+    private val typeThin = Typeface.create("sans-serif-thin", Typeface.NORMAL)
+    private val typeMedium = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    private val typeBold = Typeface.create("sans-serif", Typeface.BOLD)
+
+    private var bgShader: RadialGradient? = null
+    private var lastW = 0
+    private var lastH = 0
 
     fun draw(canvas: Canvas, width: Int, height: Int, state: DashState) {
         if (width <= 0 || height <= 0) return
+        currentCanvas = canvas
         val sx = width / BASE_W
         val sy = height / BASE_H
         canvas.save()
         canvas.scale(sx, sy)
         canvas.clipRect(0f, 0f, BASE_W, BASE_H)
 
-        // 纯黑底
-        fill.style = Paint.Style.FILL
-        fill.color = COL_BG
-        canvas.drawRect(0f, 0f, BASE_W, BASE_H, fill)
+        drawBackground(canvas)
 
         if (state.page == DashState.Page.SETTINGS) {
             drawSettings(canvas, state)
@@ -71,652 +70,738 @@ class DashboardRenderer {
             drawMain(canvas, state)
         }
 
-        // 亮度蒙版
         val maskAlpha = ((100 - state.brightness) * 2.2).toInt().coerceIn(0, 255)
         if (maskAlpha > 0) {
             maskPaint.color = Color.argb(maskAlpha, 0, 0, 0)
             canvas.drawRect(0f, 0f, BASE_W, BASE_H, maskPaint)
         }
         canvas.restore()
+        currentCanvas = null
+    }
+
+    // ------------------------------------------------------------------ 背景
+
+    private fun drawBackground(canvas: Canvas) {
+        fill.color = COL_BG
+        canvas.drawRect(0f, 0f, BASE_W, BASE_H, fill)
+        if (bgShader == null) {
+            bgShader = RadialGradient(
+                400f, -80f, 520f,
+                intArrayOf(Color.argb(44, 52, 66, 92), Color.argb(14, 26, 34, 48), Color.TRANSPARENT),
+                floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+            )
+        }
+        bgPaint.shader = bgShader
+        canvas.drawRect(0f, 0f, BASE_W, BASE_H, bgPaint)
+        bgPaint.shader = null
     }
 
     // ------------------------------------------------------------------ 主界面
 
     private fun drawMain(canvas: Canvas, state: DashState) {
-        drawAmbient(canvas, state)
-        drawEdgeBars(canvas)
-        drawTopBar(canvas, state)
-        drawArcs(canvas, state)
-        drawSpeed(canvas, state)
-        drawLeftColumn(canvas, state)
-        drawRightColumn(canvas, state)
+        val accent = accentColor(state)
+        drawTopBar(canvas, state, accent)
+        drawLeftCluster(canvas, state, accent)
+        drawCenterCar(canvas, state, accent)
+        drawRightPanel(canvas, state, accent)
         drawBottomBar(canvas, state)
     }
 
-    /** 底部中央氛围光（画在内容下层） */
-    private fun drawAmbient(canvas: Canvas, state: DashState) {
-        if (state.ambient == DashState.Ambient.OFF) return
-        if (ambientShader == null || ambientShaderFor != state.ambient) {
-            val c = when (state.ambient) {
-                DashState.Ambient.TRACK -> Color.argb(255, 255, 122, 26)
-                DashState.Ambient.BLAZE_RED -> Color.argb(255, 255, 45, 45)
-                DashState.Ambient.MINT_BLUE -> Color.argb(255, 24, 214, 232)
-                DashState.Ambient.AURORA_GREEN -> Color.argb(255, 40, 224, 122)
-                DashState.Ambient.OFF -> Color.argb(0, 0, 0, 0)
+    private fun drawTopBar(canvas: Canvas, state: DashState, accent: Int) {
+        // 时间
+        drawText(state.timeText, 36f, 32f, 22f, COL_WHITE, typeMedium, Paint.Align.LEFT)
+        val timeW = measure(state.timeText, 22f, typeMedium)
+        drawText("${state.ambientTempC}°C", 36f + timeW + 14f, 31f, 13f, COL_TEXT_DIM, null, Paint.Align.LEFT)
+
+        // 中间状态：近光 / TCS / ABS / READY
+        val cy = 24f
+        drawLowBeamIcon(canvas, 330f, cy, COL_TEXT_DIM)
+        drawTag(canvas, "TCS", 356f, cy, COL_TEXT_DIM)
+        drawTag(canvas, "ABS", 392f, cy, COL_TEXT_DIM)
+        fill.color = COL_GREEN
+        canvas.drawCircle(438f, cy, 3.2f, fill)
+        drawText("READY", 448f, cy + 4.5f, 12f, COL_GREEN, typeMedium, Paint.Align.LEFT)
+
+        // 右侧：信号、电量、续航
+        drawSignalBars(canvas, 700f, cy, 4, COL_TEXT_DIM)
+        val batteryText = "${state.batteryPercent}%"
+        drawText(batteryText, 772f, 32f, 17f, COL_WHITE, typeMedium, Paint.Align.RIGHT)
+        val batW = measure(batteryText, 17f, typeMedium)
+        drawBatteryIcon(canvas, 772f - batW - 34f, 16f, 26f, 13f, state.batteryPercent / 100f, COL_WHITE)
+        drawText("${state.rangeKm} km", 772f - batW - 46f, 31f, 13f, COL_TEXT_DIM, null, Paint.Align.RIGHT)
+
+        subtlePaint.color = COL_LINE
+        subtlePaint.strokeWidth = 1f
+        canvas.drawLine(28f, 46f, 772f, 46f, subtlePaint)
+    }
+
+    private fun drawLeftCluster(canvas: Canvas, state: DashState, accent: Int) {
+        // 档位 P R N D
+        val gearText = state.gear.uppercase(Locale.US)
+        val letters = listOf("P", "R", "N", "D")
+        var gx = 40f
+        for (letter in letters) {
+            val active = gearText.contains(letter)
+            if (active) {
+                drawText(letter, gx, 84f, 21f, accent, typeBold, Paint.Align.LEFT)
+                fill.color = accent
+                rect.set(gx - 2f, 90f, gx + 13f, 92.5f)
+                canvas.drawRoundRect(rect, 1.25f, 1.25f, fill)
+            } else {
+                drawText(letter, gx, 84f, 18f, COL_TEXT_FAINT, typeMedium, Paint.Align.LEFT)
             }
-            val r = Color.red(c)
-            val g = Color.green(c)
-            val b = Color.blue(c)
-            ambientShader = RadialGradient(
-                400f, 520f, 370f,
-                intArrayOf(
-                    Color.argb(112, r, g, b),
-                    Color.argb(46, r, g, b),
-                    Color.argb(0, r, g, b)
-                ),
-                floatArrayOf(0f, 0.55f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            ambientShaderFor = state.ambient
+            gx += 30f
         }
-        ambientPaint.shader = ambientShader
-        canvas.drawRect(0f, 0f, BASE_W, BASE_H, ambientPaint)
+        // 驾驶模式
+        fill.color = accent
+        canvas.drawCircle(44f, 110f, 2.6f, fill)
+        drawText(state.modeLabel, 54f, 114.5f, 13f, COL_TEXT_SOFT, null, Paint.Align.LEFT)
+
+        // 超大车速
+        val speedInt = state.speedKmh.coerceAtLeast(0f).roundToIntSafe()
+        val speedText = speedInt.toString()
+        val speedSize = when {
+            speedText.length >= 3 -> 132f
+            else -> 168f
+        }
+        // 速度数字底部基线
+        val baseline = 330f
+        drawText(speedText, 32f, baseline, speedSize, COL_WHITE, typeLight, Paint.Align.LEFT)
+        val sw = measure(speedText, speedSize, typeLight)
+        drawText("km/h", 36f + sw + 12f, baseline - 6f, 19f, COL_TEXT_DIM, null, Paint.Align.LEFT)
+
+        // 速度下方：单次里程与时长
+        subtlePaint.color = COL_LINE
+        subtlePaint.strokeWidth = 1f
+        canvas.drawLine(36f, 352f, 290f, 352f, subtlePaint)
+        drawText("单次里程", 36f, 376f, 11f, COL_TEXT_FAINT, null, Paint.Align.LEFT)
+        drawText(String.format(Locale.US, "%.1f km", state.tripKm), 36f, 398f, 17f, COL_TEXT_SOFT, typeMedium, Paint.Align.LEFT)
+        drawText("骑行时长", 168f, 376f, 11f, COL_TEXT_FAINT, null, Paint.Align.LEFT)
+        drawText(formatDuration(state.rideMinutes), 168f, 398f, 17f, COL_TEXT_SOFT, typeMedium, Paint.Align.LEFT)
     }
 
-    /** 左右贴边红色竖向渐变窄条 */
-    private fun drawEdgeBars(canvas: Canvas) {
-        if (edgeShader == null) {
-            edgeShader = LinearGradient(
-                0f, 0f, 0f, BASE_H,
-                intArrayOf(
-                    Color.argb(230, 255, 43, 43),
-                    Color.argb(165, 255, 43, 43),
-                    Color.argb(26, 255, 43, 43)
-                ),
-                floatArrayOf(0f, 0.55f, 1f),
-                Shader.TileMode.CLAMP
-            )
+    /** 中央车辆 SR 可视化：透视车道 + 贯穿式尾灯车辆 */
+    private fun drawCenterCar(canvas: Canvas, state: DashState, accent: Int) {
+        val cx = 438f
+        val horizon = 150f
+        val bottom = 438f
+
+        // 车道地面渐变（极淡）
+        val roadPath = Path().apply {
+            moveTo(312f, bottom)
+            lineTo(cx - 24f, horizon)
+            lineTo(cx + 24f, horizon)
+            lineTo(564f, bottom)
+            close()
         }
-        edgePaint.shader = edgeShader
-        canvas.drawRect(0f, 0f, 9f, BASE_H, edgePaint)
-        canvas.drawRect(BASE_W - 9f, 0f, BASE_W, BASE_H, edgePaint)
-    }
+        val roadShader = LinearGradient(
+            0f, horizon, 0f, bottom,
+            intArrayOf(Color.argb(0, 255, 255, 255), Color.argb(12, 255, 255, 255), Color.argb(26, 255, 255, 255)),
+            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+        )
+        fill.shader = roadShader
+        canvas.drawPath(roadPath, fill)
+        fill.shader = null
 
-    /** 顶栏：电量+续航 / 近光灯+TCS+ABS+READY+信号 / 温度+时间 */
-    private fun drawTopBar(canvas: Canvas, state: DashState) {
-        val centerY = 21.5f
-        val pct = state.batteryPercent.coerceIn(0, 100)
-
-        // 电池轮廓
-        stroke.style = Paint.Style.STROKE
-        stroke.strokeWidth = 2f
-        stroke.strokeCap = Paint.Cap.BUTT
-        stroke.color = COL_TEXT_SOFT
-        rect.set(20f, 12f, 56f, 30f)
-        canvas.drawRoundRect(rect, 3f, 3f, stroke)
-
-        // 电池正极
-        fill.style = Paint.Style.FILL
-        fill.color = COL_TEXT_SOFT
-        rect.set(56.6f, 17f, 60.5f, 25f)
-        canvas.drawRoundRect(rect, 1.2f, 1.2f, fill)
-
-        // 电量填充
-        fill.color = if (pct <= 20) COL_RED else COL_GREEN
-        val fw = 28f * pct / 100f
-        if (fw > 0.4f) {
-            rect.set(24f, 16f, 24f + fw, 26f)
-            canvas.drawRoundRect(rect, 1.5f, 1.5f, fill)
-        }
-
-        // 百分比
-        text.typeface = FONT_CONDENSED_BOLD
-        text.textAlign = Paint.Align.LEFT
-        text.textSize = 19f
-        text.letterSpacing = 0f
-        text.color = COL_TEXT
-        val pctText = "$pct%"
-        canvas.drawText(pctText, 67f, baselineFor(centerY, text), text)
-        val pctW = text.measureText(pctText)
-
-        // 续航
-        text.textSize = 15f
-        text.color = COL_TEXT_DIM
-        canvas.drawText("${state.rangeKm} km", 67f + pctW + 10f, baselineFor(centerY, text), text)
-
-        // 近光灯图标
-        drawLowBeam(canvas, 300f, 21f)
-
-        // TCS / ABS
-        text.typeface = FONT_CONDENSED_BOLD
-        text.textAlign = Paint.Align.CENTER
-        text.textSize = 13f
-        text.color = COL_TEXT_SOFT
-        canvas.drawText("TCS", 342f, baselineFor(centerY, text), text)
-        canvas.drawText("ABS", 378f, baselineFor(centerY, text), text)
-
-        // READY
-        text.textSize = 15f
-        text.color = COL_GREEN
-        canvas.drawText("READY", 430f, baselineFor(centerY, text), text)
-
-        // 信号条
-        val heights = floatArrayOf(5f, 8f, 11f, 14f, 17f)
-        fill.color = COL_ICON
-        for (i in heights.indices) {
-            val bx = 464f + i * 7f
-            rect.set(bx, 30f - heights[i], bx + 4f, 30f)
-            canvas.drawRoundRect(rect, 1f, 1f, fill)
-        }
-
-        // 温度 + 时间
-        text.typeface = FONT_CONDENSED_BOLD
-        text.textAlign = Paint.Align.RIGHT
-        text.textSize = 17f
-        text.color = COL_TEXT_SOFT
-        canvas.drawText("${state.ambientTempC}℃", 700f, baselineFor(centerY, text), text)
-        text.textSize = 21f
-        text.color = COL_TEXT
-        canvas.drawText(state.timeText, 782f, baselineFor(centerY, text), text)
-
-        // 分隔线
-        fill.color = COL_LINE
-        canvas.drawRect(0f, 44f, BASE_W, 45f, fill)
-    }
-
-    /** 近光灯图标（灯体在右 + 三道向左下倾斜光线） */
-    private fun drawLowBeam(canvas: Canvas, cx: Float, cy: Float) {
-        stroke.style = Paint.Style.STROKE
-        stroke.strokeWidth = 1.9f
-        stroke.strokeCap = Paint.Cap.ROUND
-        stroke.color = COL_TEXT
+        // 车道边线
+        subtlePaint.strokeWidth = 1.6f
+        subtlePaint.color = Color.argb(70, 220, 226, 236)
         path.reset()
-        path.moveTo(cx + 8f, cy - 7f)
-        path.lineTo(cx + 1.5f, cy - 7f)
-        path.quadTo(cx - 5f, cy - 7f, cx - 5f, cy)
-        path.quadTo(cx - 5f, cy + 7f, cx + 1.5f, cy + 7f)
-        path.lineTo(cx + 8f, cy + 7f)
-        path.close()
-        canvas.drawPath(path, stroke)
-        for (i in 0 until 3) {
-            val y0 = cy - 2f + i * 4f
-            canvas.drawLine(cx - 9f, y0, cx - 17f, y0 + 5f, stroke)
+        path.moveTo(314f, bottom)
+        path.cubicTo(356f, 360f, 402f, 230f, cx - 22f, horizon)
+        canvas.drawPath(path, subtlePaint)
+        path.reset()
+        path.moveTo(562f, bottom)
+        path.cubicTo(520f, 360f, 474f, 230f, cx + 22f, horizon)
+        canvas.drawPath(path, subtlePaint)
+
+        // 车道中央流动虚线
+        val speedFactor = (state.speedKmh / 40f).coerceIn(0f, 1.8f)
+        val now = System.currentTimeMillis() / 1000f
+        val phase = (now * (0.35f + speedFactor * 1.1f)) % 1f
+        val dashCount = 5
+        for (i in 0 until dashCount) {
+            val f = ((i + phase) / dashCount) * 1f
+            val t = f * f // 透视：近处间隔大
+            val y = horizon + (bottom - horizon) * t
+            if (y < horizon + 14f) continue
+            val halfWidth = 4f + t * 16f
+            val len = 6f + t * 26f
+            subtlePaint.color = Color.argb((25 + t * 110).toInt(), 255, 255, 255)
+            subtlePaint.strokeWidth = 1.2f + t * 1.8f
+            canvas.drawLine(cx, y, cx, y + len, subtlePaint)
         }
+
+        // 顶部小字
+        drawText("智能驾驶辅助", cx, 108f, 11f, COL_TEXT_FAINT, null, Paint.Align.CENTER)
+        drawText("VISUALIZATION", cx, 124f, 8.5f, Color.argb(90, 150, 156, 166), null, Paint.Align.CENTER)
+
+        // 车辆投影
+        glowPaint.shader = RadialGradient(
+            cx, 356f, 150f,
+            intArrayOf(Color.argb(120, 0, 0, 0), Color.argb(60, 0, 0, 0), Color.TRANSPARENT),
+            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+        )
+        rect.set(cx - 150f, 316f, cx + 150f, 396f)
+        canvas.save()
+        canvas.scale(1f, 0.28f, cx, 356f)
+        canvas.drawOval(rect, glowPaint)
+        canvas.restore()
+        glowPaint.shader = null
+
+        drawCarRear(canvas, cx, 352f, accent)
     }
 
-    /**
-     * 左右对称弧形刻度。
-     * 圆心 (400, 232)，半径 222，左右各±34°；0 在下方端点，50 在上方端点；
-     * 左弧 146°→214°（顺时针），右弧 34°→-34°（逆时针）。
-     */
-    private fun drawArcs(canvas: Canvas, state: DashState) {
-        val cx = ARC_CX
-        val cy = ARC_CY
-        val r = ARC_R
-        val half = ARC_HALF_SPAN
-        val leftStart = 180f - half
-        val rightStart = half
-        val sweep = half * 2f
-        val speed = state.speedKmh.coerceIn(0f, ARC_MAX_SPEED)
-        val frac = speed / ARC_MAX_SPEED
+    /** 车尾：低趴宽体 + 贯穿式光环尾灯 */
+    private fun drawCarRear(canvas: Canvas, cx: Float, baseY: Float, accent: Int) {
+        val w = 186f
+        val left = cx - w / 2f
+        val right = cx + w / 2f
+        val top = baseY - 92f
 
-        // 底弧
-        rect.set(cx - r, cy - r, cx + r, cy + r)
-        arcPaint.strokeWidth = 2.5f
-        arcPaint.color = COL_ARC_TRACK
-        canvas.drawArc(rect, leftStart, sweep, false, arcPaint)
-        canvas.drawArc(rect, rightStart, -sweep, false, arcPaint)
-
-        // 当前速度进度弧
-        if (frac > 0.004f) {
-            arcPaint.strokeWidth = 4.5f
-            arcPaint.color = COL_WHITE
-            canvas.drawArc(rect, leftStart, sweep * frac, false, arcPaint)
-            canvas.drawArc(rect, rightStart, -sweep * frac, false, arcPaint)
+        // 车体轮廓
+        val body = Path().apply {
+            moveTo(left + 6f, baseY)
+            lineTo(left, baseY - 30f)
+            cubicTo(left - 2f, baseY - 48f, left + 22f, baseY - 58f, left + 44f, baseY - 60f)
+            cubicTo(left + 62f, baseY - 88f, left + 86f, top, cx, top)
+            cubicTo(right - 86f, top, right - 62f, baseY - 88f, right - 44f, baseY - 60f)
+            cubicTo(right - 22f, baseY - 58f, right + 2f, baseY - 48f, right, baseY - 30f)
+            lineTo(right - 6f, baseY)
+            close()
         }
+        val bodyShader = LinearGradient(
+            0f, top, 0f, baseY,
+            intArrayOf(Color.rgb(38, 43, 52), Color.rgb(22, 25, 31), Color.rgb(12, 14, 18)),
+            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+        )
+        fill.shader = bodyShader
+        canvas.drawPath(body, fill)
+        fill.shader = null
 
-        // 刻度与数字（每 5 一格刻度，每 10 一个数字；>=40 红色）
-        for (v in 0..50 step 5) {
-            val f = v / ARC_MAX_SPEED
-            val isMajor = v % 10 == 0
-            val color = if (v >= 40) COL_RED else COL_TICK
-            val tickLen = if (isMajor) 9.5f else 5.5f
-            val radL = Math.toRadians((leftStart + sweep * f).toDouble())
-            val radR = Math.toRadians((rightStart - sweep * f).toDouble())
-            val cosL = cos(radL).toFloat()
-            val sinL = sin(radL).toFloat()
-            val cosR = cos(radR).toFloat()
-            val sinR = sin(radR).toFloat()
+        // 车身高光边
+        subtlePaint.strokeWidth = 1.3f
+        subtlePaint.color = Color.argb(70, 220, 226, 236)
+        canvas.drawPath(body, subtlePaint)
 
-            arcPaint.strokeWidth = if (isMajor) 2.2f else 1.4f
-            arcPaint.color = color
-            val r0 = r + 2f
-            val r1 = r + 2f + tickLen
-            canvas.drawLine(cx + r0 * cosL, cy + r0 * sinL, cx + r1 * cosL, cy + r1 * sinL, arcPaint)
-            canvas.drawLine(cx + r0 * cosR, cy + r0 * sinR, cx + r1 * cosR, cy + r1 * sinR, arcPaint)
+        // 后挡风玻璃
+        val glass = Path().apply {
+            moveTo(cx - 50f, baseY - 62f)
+            cubicTo(cx - 40f, baseY - 84f, cx - 22f, baseY - 90f, cx, baseY - 90f)
+            cubicTo(cx + 22f, baseY - 90f, cx + 40f, baseY - 84f, cx + 50f, baseY - 62f)
+            cubicTo(cx + 28f, baseY - 56f, cx - 28f, baseY - 56f, cx - 50f, baseY - 62f)
+            close()
+        }
+        val glassShader = LinearGradient(
+            0f, baseY - 92f, 0f, baseY - 56f,
+            intArrayOf(Color.rgb(30, 38, 50), Color.rgb(10, 13, 18)),
+            floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
+        )
+        fill.shader = glassShader
+        canvas.drawPath(glass, fill)
+        fill.shader = null
+        subtlePaint.strokeWidth = 1f
+        subtlePaint.color = Color.argb(42, 200, 210, 225)
+        canvas.drawPath(glass, subtlePaint)
 
-            if (isMajor) {
-                text.typeface = FONT_CONDENSED_BOLD
-                text.textAlign = Paint.Align.CENTER
-                text.textSize = 17f
-                text.letterSpacing = 0f
-                text.color = color
-                val lx = cx + ARC_LABEL_R * cosL
-                val ly = cy + ARC_LABEL_R * sinL
-                canvas.drawText(v.toString(), lx, baselineFor(ly, text), text)
-                val rx = cx + ARC_LABEL_R * cosR
-                val ry = cy + ARC_LABEL_R * sinR
-                canvas.drawText(v.toString(), rx, baselineFor(ry, text), text)
+        // 肩线
+        subtlePaint.strokeWidth = 1.2f
+        subtlePaint.color = Color.argb(42, 255, 255, 255)
+        canvas.drawLine(left + 16f, baseY - 38f, cx - 36f, baseY - 42f, subtlePaint)
+        canvas.drawLine(cx + 36f, baseY - 42f, right - 16f, baseY - 38f, subtlePaint)
+
+        // 贯穿式尾灯（带光晕）
+        val lightY = baseY - 30f
+        val lightLeft = left + 10f
+        val lightRight = right - 10f
+        // 光晕
+        stroke.color = Color.argb(70, 255, 76, 48)
+        stroke.strokeWidth = 12f
+        stroke.maskFilter = null
+        canvas.drawLine(lightLeft + 4f, lightY, lightRight - 4f, lightY, stroke)
+        // 灯带主体
+        val tailShader = LinearGradient(
+            lightLeft, 0f, lightRight, 0f,
+            intArrayOf(Color.rgb(255, 92, 54), Color.rgb(255, 60, 40), Color.rgb(255, 92, 54)),
+            floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP
+        )
+        stroke.shader = tailShader
+        stroke.strokeWidth = 3.4f
+        stroke.color = Color.WHITE
+        canvas.drawLine(lightLeft, lightY, lightRight, lightY, stroke)
+        stroke.shader = null
+        // 两端竖折
+        stroke.strokeWidth = 3f
+        stroke.color = Color.rgb(255, 72, 44)
+        canvas.drawLine(lightLeft, lightY, lightLeft - 1f, lightY + 7f, stroke)
+        canvas.drawLine(lightRight, lightY, lightRight + 1f, lightY + 7f, stroke)
+
+        // 牌照区域
+        fill.color = Color.rgb(16, 18, 22)
+        rect.set(cx - 22f, baseY - 22f, cx + 22f, baseY - 10f)
+        canvas.drawRoundRect(rect, 3f, 3f, fill)
+        drawText("SU7", cx, baseY - 14f, 8f, Color.argb(150, 190, 198, 210), typeMedium, Paint.Align.CENTER)
+
+        // 底部扩散器
+        subtlePaint.strokeWidth = 1.2f
+        subtlePaint.color = Color.argb(60, 190, 198, 210)
+        canvas.drawLine(left + 18f, baseY - 3f, right - 18f, baseY - 3f, subtlePaint)
+
+        // 车轮（只露下沿）
+        fill.color = Color.rgb(8, 9, 11)
+        rect.set(left - 2f, baseY - 20f, left + 16f, baseY + 4f)
+        canvas.drawRoundRect(rect, 5f, 5f, fill)
+        rect.set(right - 16f, baseY - 20f, right + 2f, baseY + 4f)
+        canvas.drawRoundRect(rect, 5f, 5f, fill)
+    }
+
+    private fun drawRightPanel(canvas: Canvas, state: DashState, accent: Int) {
+        val x = 582f
+        val right = 772f
+
+        // 瞬时功率
+        drawText("瞬时功率", x, 78f, 11f, COL_TEXT_FAINT, null, Paint.Align.LEFT)
+        val power = state.powerKw
+        val (powerValue, powerUnit) = formatPower(power, state.powerUnit)
+        drawText(powerValue, x, 124f, 42f, COL_WHITE, typeLight, Paint.Align.LEFT)
+        val pvW = measure(powerValue, 42f, typeLight)
+        drawText(powerUnit, x + pvW + 8f, 122f, 14f, COL_TEXT_DIM, null, Paint.Align.LEFT)
+
+        // 功率条
+        val barY = 146f
+        val barH = 6f
+        fill.color = COL_TRACK
+        rect.set(x, barY, right, barY + barH)
+        canvas.drawRoundRect(rect, barH / 2f, barH / 2f, fill)
+        val ratio = (abs(power) / 5f).coerceIn(0f, 1f)
+        if (ratio > 0.004f) {
+            val fillW = maxOf(barH, (right - x) * ratio)
+            val shader = LinearGradient(
+                x, 0f, x + fillW, 0f,
+                intArrayOf(accent, blend(accent, Color.WHITE, 0.35f)),
+                null, Shader.TileMode.CLAMP
+            )
+            fill.shader = shader
+            rect.set(x, barY, x + fillW, barY + barH)
+            canvas.drawRoundRect(rect, barH / 2f, barH / 2f, fill)
+            fill.shader = null
+            // 指示点
+            fill.color = Color.WHITE
+            canvas.drawCircle(x + fillW, barY + barH / 2f, 4.2f, fill)
+        }
+        drawText("0", x, barY + 22f, 9.5f, COL_TEXT_FAINT, null, Paint.Align.LEFT)
+        drawText("5 kW", right, barY + 22f, 9.5f, COL_TEXT_FAINT, null, Paint.Align.RIGHT)
+
+        // 能流曲线（装饰性实时曲线）
+        val chartTop = 190f
+        val chartBottom = 240f
+        drawText("能量流", x, chartTop - 6f, 10.5f, COL_TEXT_FAINT, null, Paint.Align.LEFT)
+        val now = System.currentTimeMillis() / 1000f
+        val wavePath = Path()
+        val waveFill = Path()
+        val steps = 40
+        for (i in 0..steps) {
+            val f = i / steps.toFloat()
+            val px = x + (right - x) * f
+            val amp = 0.25f + (state.speedKmh / 40f).coerceIn(0f, 1f) * 0.55f
+            val v = 0.5f + 0.36f * amp * sin(f * 9f + now * 1.4f) + 0.12f * sin(f * 21f - now * 0.8f)
+            val py = chartBottom - (chartBottom - chartTop) * v.coerceIn(0.05f, 0.95f)
+            if (i == 0) {
+                wavePath.moveTo(px, py)
+                waveFill.moveTo(px, chartBottom)
+                waveFill.lineTo(px, py)
+            } else {
+                wavePath.lineTo(px, py)
+                waveFill.lineTo(px, py)
             }
         }
+        waveFill.lineTo(right, chartBottom)
+        waveFill.close()
+        val areaShader = LinearGradient(
+            0f, chartTop, 0f, chartBottom,
+            intArrayOf(withAlpha(accent, 70), Color.TRANSPARENT),
+            null, Shader.TileMode.CLAMP
+        )
+        fill.shader = areaShader
+        canvas.drawPath(waveFill, fill)
+        fill.shader = null
+        subtlePaint.color = withAlpha(accent, 220)
+        subtlePaint.strokeWidth = 1.7f
+        canvas.drawPath(wavePath, subtlePaint)
 
-        // 当前速度短粗指示线
-        arcPaint.strokeWidth = 5f
-        arcPaint.color = if (speed >= 40f) COL_RED else COL_WHITE
-        val radL = Math.toRadians((leftStart + sweep * frac).toDouble())
-        val radR = Math.toRadians((rightStart - sweep * frac).toDouble())
-        val cosL = cos(radL).toFloat()
-        val sinL = sin(radL).toFloat()
-        val cosR = cos(radR).toFloat()
-        val sinR = sin(radR).toFloat()
-        val ri = r - 8f
-        val ro = r + 11f
-        canvas.drawLine(cx + ri * cosL, cy + ri * sinL, cx + ro * cosL, cy + ro * sinL, arcPaint)
-        canvas.drawLine(cx + ri * cosR, cy + ri * sinR, cx + ro * cosR, cy + ro * sinR, arcPaint)
-    }
+        // 电量
+        subtlePaint.color = COL_LINE
+        subtlePaint.strokeWidth = 1f
+        canvas.drawLine(x, 268f, right, 268f, subtlePaint)
 
-    /** 中央超大车速 + km/h */
-    private fun drawSpeed(canvas: Canvas, state: DashState) {
-        val shown = state.speedKmh.roundToInt().coerceIn(0, 199)
-        val s = shown.toString()
-        text.typeface = FONT_CONDENSED_BOLD
-        text.textAlign = Paint.Align.CENTER
-        text.letterSpacing = 0f
-        text.textSize = if (s.length <= 2) 148f else 118f
-        text.color = COL_WHITE
-        canvas.drawText(s, 400f, baselineFor(186f, text), text)
+        drawText("电量", x, 288f, 11f, COL_TEXT_FAINT, null, Paint.Align.LEFT)
+        drawText("${state.batteryPercent}%", x, 330f, 40f, COL_WHITE, typeLight, Paint.Align.LEFT)
+        drawText("续航 ${state.rangeKm} km", right, 326f, 16f, COL_TEXT_SOFT, typeMedium, Paint.Align.RIGHT)
 
-        text.textSize = 21f
-        text.color = COL_TEXT_DIM
-        text.letterSpacing = 0.12f
-        canvas.drawText("km/h", 400f, baselineFor(259f, text), text)
-        text.letterSpacing = 0f
-    }
-
-    /** 左列：单次里程 / 骑行时长 */
-    private fun drawLeftColumn(canvas: Canvas, state: DashState) {
-        val x = 26f
-        text.typeface = Typeface.DEFAULT
-        text.textAlign = Paint.Align.LEFT
-        text.textSize = 12.5f
-        text.letterSpacing = 0.04f
-        text.color = COL_TEXT_DIM
-        canvas.drawText("单次里程", x, baselineFor(142f, text), text)
-        canvas.drawText("骑行时长", x, baselineFor(224f, text), text)
-        text.letterSpacing = 0f
-
-        text.typeface = FONT_CONDENSED_BOLD
-        text.textSize = 25f
-        text.color = COL_TEXT
-        canvas.drawText(String.format(Locale.US, "%.1f km", state.tripKm), x, baselineFor(171f, text), text)
-        val h = state.rideMinutes / 60
-        val m = state.rideMinutes % 60
-        canvas.drawText("${h}h ${m}min", x, baselineFor(253f, text), text)
-    }
-
-    /** 右列：瞬时功率 + 档位圆形徽章 */
-    private fun drawRightColumn(canvas: Canvas, state: DashState) {
-        val rightX = 776f
-        text.typeface = Typeface.DEFAULT
-        text.textAlign = Paint.Align.RIGHT
-        text.textSize = 12.5f
-        text.letterSpacing = 0.04f
-        text.color = COL_TEXT_DIM
-        canvas.drawText("瞬时功率", rightX, baselineFor(142f, text), text)
-        text.letterSpacing = 0f
-
-        text.typeface = FONT_CONDENSED_BOLD
-        text.textSize = 25f
-        text.color = COL_TEXT
-        canvas.drawText(formatPower(state), rightX, baselineFor(173f, text), text)
-
-        // 档位徽章
-        val gx = 726f
-        val gy = 244f
-        val gr = 31f
-        stroke.style = Paint.Style.STROKE
-        stroke.strokeWidth = 2.4f
-        stroke.strokeCap = Paint.Cap.BUTT
-        stroke.color = COL_TEXT_SOFT
-        canvas.drawCircle(gx, gy, gr, stroke)
-        fill.style = Paint.Style.FILL
-        fill.color = Color.argb(24, 255, 255, 255)
-        canvas.drawCircle(gx, gy, gr - 3f, fill)
-
-        text.typeface = FONT_CONDENSED_BOLD
-        text.textAlign = Paint.Align.CENTER
-        text.textSize = 24f
-        text.color = COL_WHITE
-        canvas.drawText(state.gear, gx, baselineFor(gy - 6f, text), text)
-
-        text.typeface = Typeface.DEFAULT
-        text.textSize = 10.5f
-        text.color = COL_TEXT_DIM
-        canvas.drawText("档位", gx, baselineFor(gy + 16f, text), text)
-    }
-
-    private fun formatPower(state: DashState): String {
-        val kw = state.powerKw
-        val absKw = abs(kw)
-        return when (state.powerUnit) {
-            DashState.PowerUnit.AUTO ->
-                if (absKw < 10f) String.format(Locale.US, "%.1f kW", kw)
-                else String.format(Locale.US, "%.0f W", kw * 1000f)
-            DashState.PowerUnit.WATT -> String.format(Locale.US, "%.0f W", kw * 1000f)
-            DashState.PowerUnit.KILOWATT -> String.format(Locale.US, "%.1f kW", kw)
+        val batY = 344f
+        val batH = 5f
+        fill.color = COL_TRACK
+        rect.set(x, batY, right, batY + batH)
+        canvas.drawRoundRect(rect, batH / 2f, batH / 2f, fill)
+        val batRatio = (state.batteryPercent / 100f).coerceIn(0f, 1f)
+        if (batRatio > 0.004f) {
+            val batW = maxOf(batH, (right - x) * batRatio)
+            val batShader = LinearGradient(
+                x, 0f, x + batW, 0f,
+                intArrayOf(Color.rgb(255, 132, 40), accent),
+                null, Shader.TileMode.CLAMP
+            )
+            fill.shader = batShader
+            rect.set(x, batY, x + batW, batY + batH)
+            canvas.drawRoundRect(rect, batH / 2f, batH / 2f, fill)
+            fill.shader = null
         }
+
+        // 行程摘要
+        subtlePaint.color = COL_LINE
+        subtlePaint.strokeWidth = 1f
+        canvas.drawLine(x, 366f, right, 366f, subtlePaint)
+        drawText("骑行时长", x, 386f, 10.5f, COL_TEXT_FAINT, null, Paint.Align.LEFT)
+        drawText(formatDuration(state.rideMinutes), x, 404f, 15f, COL_TEXT_SOFT, typeMedium, Paint.Align.LEFT)
+        drawText("骑行模式", right, 386f, 10.5f, COL_TEXT_FAINT, null, Paint.Align.RIGHT)
+        drawText(state.modeLabel, right, 404f, 15f, COL_TEXT_SOFT, typeMedium, Paint.Align.RIGHT)
     }
 
-    /** 底栏：总里程 / 前胎压 / 导航·音乐·应用图标 / 后胎压 / 骑行模式 */
     private fun drawBottomBar(canvas: Canvas, state: DashState) {
-        fill.style = Paint.Style.FILL
-        fill.color = COL_LINE
-        canvas.drawRect(0f, 384f, BASE_W, 385f, fill)
-        fill.color = COL_LINE_DIM
-        canvas.drawRect(24f, 452f, 776f, 453f, fill)
-
-        drawBottomStat(canvas, 68f, "总里程", String.format(Locale.US, "%.1f km", state.totalKm))
-        drawBottomStat(canvas, 196f, "前胎压", state.frontBar)
-        drawBottomStat(canvas, 604f, "后胎压", state.rearBar)
-        drawBottomStat(canvas, 732f, "骑行模式", state.modeLabel)
-
-        drawNavIcon(canvas, 352f, 414f)
-        drawMusicIcon(canvas, 400f, 414f)
-        drawGridIcon(canvas, 448f, 414f)
-    }
-
-    private fun drawBottomStat(canvas: Canvas, cx: Float, label: String, value: String) {
-        text.typeface = Typeface.DEFAULT
-        text.textAlign = Paint.Align.CENTER
-        text.textSize = 11.5f
-        text.letterSpacing = 0f
-        text.color = COL_TEXT_DIM
-        canvas.drawText(label, cx, baselineFor(399f, text), text)
-
-        text.typeface = FONT_CONDENSED_BOLD
-        text.textSize = 20f
-        text.color = COL_TEXT
-        canvas.drawText(value, cx, baselineFor(425f, text), text)
-    }
-
-    private fun drawNavIcon(canvas: Canvas, cx: Float, cy: Float) {
-        fill.style = Paint.Style.FILL
-        fill.color = COL_ICON
-        path.reset()
-        path.moveTo(cx, cy - 9f)
-        path.lineTo(cx + 8f, cy + 7f)
-        path.lineTo(cx, cy + 3.5f)
-        path.lineTo(cx - 8f, cy + 7f)
-        path.close()
-        canvas.drawPath(path, fill)
-    }
-
-    private fun drawMusicIcon(canvas: Canvas, cx: Float, cy: Float) {
-        fill.style = Paint.Style.FILL
-        fill.color = COL_ICON
-        // 符头
-        rect.set(cx - 7f, cy + 2f, cx + 1f, cy + 8.5f)
-        canvas.drawOval(rect, fill)
-        // 符干
-        rect.set(cx - 1.2f, cy - 9f, cx + 1.4f, cy + 5.5f)
-        canvas.drawRoundRect(rect, 1f, 1f, fill)
-        // 符尾
-        path.reset()
-        path.moveTo(cx + 1.2f, cy - 9f)
-        path.quadTo(cx + 7.5f, cy - 7f, cx + 7.5f, cy - 1.5f)
-        path.quadTo(cx + 5f, cy - 5f, cx + 1.2f, cy - 4.5f)
-        path.close()
-        canvas.drawPath(path, fill)
-    }
-
-    private fun drawGridIcon(canvas: Canvas, cx: Float, cy: Float) {
-        fill.style = Paint.Style.FILL
-        fill.color = COL_ICON
-        val s = 4.6f
-        val gap = 2.6f
-        val total = s * 3 + gap * 2
-        val startX = cx - total / 2f
-        val startY = cy - total / 2f
-        for (r in 0..2) {
-            for (c in 0..2) {
-                val x = startX + c * (s + gap)
-                val y = startY + r * (s + gap)
-                rect.set(x, y, x + s, y + s)
-                canvas.drawRoundRect(rect, 1.2f, 1.2f, fill)
-            }
-        }
+        subtlePaint.color = COL_LINE
+        subtlePaint.strokeWidth = 1f
+        canvas.drawLine(28f, 438f, 772f, 438f, subtlePaint)
+        val y = 458f
+        drawText("ODO ${String.format(Locale.US, "%.1f", state.totalKm)} km", 36f, y, 11f, COL_TEXT_FAINT, null, Paint.Align.LEFT)
+        drawText("前胎 ${state.frontBar} bar", 260f, y, 11f, COL_TEXT_FAINT, null, Paint.Align.LEFT)
+        drawText("后胎 ${state.rearBar} bar", 388f, y, 11f, COL_TEXT_FAINT, null, Paint.Align.LEFT)
+        drawText("ZEEHO OS", 772f, y, 11f, COL_TEXT_FAINT, null, Paint.Align.RIGHT)
     }
 
     // ------------------------------------------------------------------ 设置页
 
     private fun drawSettings(canvas: Canvas, state: DashState) {
-        drawAmbient(canvas, state)
-        drawEdgeBars(canvas)
+        // 标题
+        drawText("设置", 36f, 62f, 26f, COL_WHITE, typeMedium, Paint.Align.LEFT)
+        drawText("仪表偏好", 92f, 60f, 12f, COL_TEXT_FAINT, null, Paint.Align.LEFT)
 
-        // 左列 5 个页签
-        val tabs = arrayOf("设置", "车辆控制", "连接手机", "设备信息", "仪表设置")
-        val activeTab = 4
-        text.typeface = Typeface.DEFAULT_BOLD
-        text.textAlign = Paint.Align.CENTER
-        text.letterSpacing = 0f
-        for (i in tabs.indices) {
-            val cy = 80f + i * 75f
-            val active = i == activeTab
-            text.textSize = 21f
-            text.color = if (active) COL_BLUE_BRIGHT else COL_TAB_DIM
-            canvas.drawText(tabs[i], 96f, baselineFor(cy, text), text)
+        // 左侧页签
+        val tabs = arrayOf("车辆控制", "连接手机", "设备信息", "仪表设置")
+        var ty = 140f
+        for ((i, tab) in tabs.withIndex()) {
+            val active = i == tabs.lastIndex
             if (active) {
-                val tw = text.measureText(tabs[i])
-                fill.style = Paint.Style.FILL
-                fill.color = COL_BLUE_BRIGHT
-                rect.set(96f - tw / 2f, cy + 17f, 96f + tw / 2f, cy + 20.5f)
-                canvas.drawRoundRect(rect, 1.8f, 1.8f, fill)
+                fill.color = accentColor(state)
+                rect.set(30f, ty - 15f, 33.5f, ty + 8f)
+                canvas.drawRoundRect(rect, 1.75f, 1.75f, fill)
+                drawText(tab, 46f, ty, 16f, COL_WHITE, typeMedium, Paint.Align.LEFT)
+            } else {
+                drawText(tab, 46f, ty, 15f, COL_TEXT_DIM, null, Paint.Align.LEFT)
             }
+            ty += 64f
         }
+        subtlePaint.color = COL_LINE
+        subtlePaint.strokeWidth = 1f
+        canvas.drawLine(196f, 92f, 196f, 430f, subtlePaint)
 
-        // 竖向分隔线
-        fill.style = Paint.Style.FILL
-        fill.color = COL_LINE
-        canvas.drawRect(190f, 26f, 191f, 454f, fill)
-
-        // 右侧 5 行设置
-        val labels = arrayOf("亮度", "底部氛围背光", "功率显示单位", "氮气加速特效", "氮气进入延时")
-        val options = arrayOf<Array<String>>(
-            arrayOf("25%", "40%", "60%", "80%", "100%"),
-            arrayOf("赛道模式", "炽焰红", "薄荷蓝", "极光绿", "关闭"),
-            arrayOf("自动(<10kW)", "始终瓦特(W)", "始终千瓦(kW)"),
-            arrayOf("开启", "关闭"),
-            arrayOf("0.0秒", "0.5秒", "1.0秒", "1.5秒", "2.0秒")
+        // 右侧 5 行
+        val rows = arrayOf(
+            "亮度",
+            "氛围灯",
+            "功率单位",
+            "氮气特效",
+            "氮气延时"
         )
-        val selected = intArrayOf(
-            brightnessIndex(state.brightness),
-            state.ambient.ordinal.coerceIn(0, 4),
-            state.powerUnit.ordinal.coerceIn(0, 2),
-            if (state.nitroEnabled) 0 else 1,
-            nitroDelayIndex(state.nitroDelay)
-        )
-        val focusedRow = state.settingsRow.coerceIn(0, 4)
-        val rowLeft = 218f
-        val rowRight = 780f
-        for (i in labels.indices) {
-            val cy = 70f + i * 84f
-            val top = cy - 32f
-            val bottom = cy + 32f
-            val focused = i == focusedRow
+        val accent = accentColor(state)
+        val rowLeft = 226f
+        val rowRight = 772f
+        val rowHeight = 62f
+        val rowGap = 8f
+        val startY = 96f
 
-            fill.style = Paint.Style.FILL
-            fill.color = if (focused) COL_ROW_BG_FOCUS else COL_ROW_BG
-            rect.set(rowLeft, top, rowRight, bottom)
-            canvas.drawRoundRect(rect, 12f, 12f, fill)
-
+        for (row in rows.indices) {
+            val top = startY + row * (rowHeight + rowGap)
+            val focused = row == state.settingsRow.coerceIn(0, rows.lastIndex)
+            rect.set(rowLeft, top, rowRight, top + rowHeight)
+            fill.color = if (focused) COL_CARD_FOCUS else COL_CARD
+            canvas.drawRoundRect(rect, 14f, 14f, fill)
             if (focused) {
-                stroke.style = Paint.Style.STROKE
-                stroke.strokeWidth = 1.6f
-                stroke.strokeCap = Paint.Cap.BUTT
-                stroke.color = COL_BLUE_BRIGHT
-                rect.set(rowLeft + 0.8f, top + 0.8f, rowRight - 0.8f, bottom - 0.8f)
-                canvas.drawRoundRect(rect, 12f, 12f, stroke)
-
-                fill.color = COL_BLUE_BRIGHT
-                rect.set(rowLeft - 12f, top + 10f, rowLeft - 6f, bottom - 10f)
-                canvas.drawRoundRect(rect, 3f, 3f, fill)
+                subtlePaint.color = withAlpha(accent, 200)
+                subtlePaint.strokeWidth = 1.4f
+                canvas.drawRoundRect(rect, 14f, 14f, subtlePaint)
             }
+            val cy = top + rowHeight / 2f
+            drawText(rows[row], rowLeft + 20f, cy + 5f, 14.5f, if (focused) COL_WHITE else COL_TEXT_SOFT, typeMedium, Paint.Align.LEFT)
 
-            text.typeface = Typeface.DEFAULT_BOLD
-            text.textAlign = Paint.Align.LEFT
-            text.textSize = 18f
-            text.letterSpacing = 0f
-            text.color = if (focused) COL_WHITE else COL_TEXT_SOFT
-            val labelX = rowLeft + 18f
-            canvas.drawText(labels[i], labelX, baselineFor(cy, text), text)
-            val labelW = text.measureText(labels[i])
-            val capLeft = labelX + labelW + 18f
-            val capRight = rowRight - 14f
-            drawCapsules(canvas, options[i], selected[i], capLeft, capRight, cy, focused)
+            val options: List<String>
+            val selected: Int
+            when (row) {
+                0 -> {
+                    options = listOf("25%", "40%", "60%", "80%", "100%")
+                    selected = brightnessIndex(state.brightness)
+                }
+                1 -> {
+                    options = listOf("赛道", "炽焰红", "薄荷蓝", "极光绿", "关闭")
+                    selected = state.ambient.ordinal
+                }
+                2 -> {
+                    options = listOf("自动", "瓦特", "千瓦")
+                    selected = state.powerUnit.ordinal
+                }
+                3 -> {
+                    options = listOf("开启", "关闭")
+                    selected = if (state.nitroEnabled) 0 else 1
+                }
+                else -> {
+                    options = listOf("0.0s", "0.5s", "1.0s", "1.5s", "2.0s")
+                    selected = nitroDelayIndex(state.nitroDelay)
+                }
+            }
+            drawPills(canvas, options, selected, rowLeft + 128f, cy, rowRight - 14f, accent)
         }
     }
 
-    /** 圆角胶囊选项：选中蓝底白字，未选深灰底 */
-    private fun drawCapsules(
+    private fun drawPills(
         canvas: Canvas,
-        options: Array<String>,
+        options: List<String>,
         selected: Int,
-        left: Float,
-        right: Float,
-        cy: Float,
-        rowFocused: Boolean
+        startX: Float,
+        centerY: Float,
+        maxRight: Float,
+        accent: Int
     ) {
-        val n = options.size
-        if (n == 0) return
-        val gap = 7f
-        val avail = (right - left).coerceAtLeast(60f)
-        var textSize = 14.5f
-        var pad = 11f
-        val widths = FloatArray(n)
-        var sum = 0f
-        while (true) {
-            text.typeface = Typeface.DEFAULT_BOLD
-            text.textSize = textSize
-            text.letterSpacing = 0f
-            sum = 0f
-            for (i in 0 until n) {
-                widths[i] = text.measureText(options[i]) + pad * 2f
-                sum += widths[i]
+        val gap = 6f
+        val pillH = 28f
+        var textSize = 11.5f
+        var pad = 10f
+        // 计算宽度，必要时压缩
+        fun widths(ts: Float, pd: Float): FloatArray {
+            val arr = FloatArray(options.size)
+            for (i in options.indices) {
+                arr[i] = measure(options[i], ts, typeMedium) + pd * 2f
             }
-            if (sum + gap * (n - 1) <= avail || textSize <= 9f) break
-            textSize -= 0.5f
-            pad = (pad - 0.3f).coerceAtLeast(7f)
+            return arr
         }
-        val total = sum + gap * (n - 1)
-        val scale = if (total > avail) avail / total else 1f
-        val radius = 13.5f
-        val drawTextSize = textSize * minOf(1f, scale)
-        var x = left
-        for (i in 0 until n) {
-            val w = widths[i] * scale
+        var ws = widths(textSize, pad)
+        var total = ws.sum() + gap * (options.size - 1)
+        val avail = maxRight - startX
+        while (total > avail && pad > 5f) {
+            pad -= 1f
+            ws = widths(textSize, pad)
+            total = ws.sum() + gap * (options.size - 1)
+        }
+        while (total > avail && textSize > 8.5f) {
+            textSize -= 0.5f
+            ws = widths(textSize, pad)
+            total = ws.sum() + gap * (options.size - 1)
+        }
+        val scale = if (total > avail && total > 0f) avail / total else 1f
+        var x = startX
+        for (i in options.indices) {
+            val w = ws[i] * scale
             val isSel = i == selected
-            fill.style = Paint.Style.FILL
-            fill.color = if (isSel) COL_BLUE_PILL else COL_CAPSULE_BG
-            rect.set(x, cy - radius, x + w, cy + radius)
-            canvas.drawRoundRect(rect, radius, radius, fill)
-
-            if (!isSel && rowFocused) {
-                stroke.style = Paint.Style.STROKE
-                stroke.strokeWidth = 1f
-                stroke.color = Color.argb(90, 160, 175, 195)
-                rect.set(x + 0.5f, cy - radius + 0.5f, x + w - 0.5f, cy + radius - 0.5f)
-                canvas.drawRoundRect(rect, radius, radius, stroke)
+            rect.set(x, centerY - pillH / 2f, x + w, centerY + pillH / 2f)
+            if (isSel) {
+                fill.color = accent
+                canvas.drawRoundRect(rect, pillH / 2f, pillH / 2f, fill)
+            } else {
+                fill.color = COL_PILL
+                canvas.drawRoundRect(rect, pillH / 2f, pillH / 2f, fill)
             }
-
-            text.typeface = if (isSel) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-            text.textAlign = Paint.Align.CENTER
-            text.textSize = drawTextSize
-            text.color = if (isSel) COL_WHITE else COL_CAPSULE_TEXT
-            canvas.drawText(options[i], x + w / 2f, baselineFor(cy, text), text)
+            textPaint.textSize = textSize * scale
+            textPaint.typeface = if (isSel) typeMedium else null
+            textPaint.color = if (isSel) COL_WHITE else COL_TEXT_DIM
+            textPaint.textAlign = Paint.Align.CENTER
+            val fm = textPaint.fontMetrics
+            val baseline = centerY - (fm.ascent + fm.descent) / 2f
+            canvas.drawText(options[i], x + w / 2f, baseline, textPaint)
             x += w + gap
         }
     }
 
-    // ------------------------------------------------------------------ 工具
+    // ------------------------------------------------------------------ 绘制辅助
 
-    private fun baselineFor(centerY: Float, paint: Paint): Float {
-        val fm = paint.fontMetrics
-        return centerY - (fm.ascent + fm.descent) / 2f
+    private fun drawText(
+        value: String,
+        x: Float,
+        y: Float,
+        size: Float,
+        color: Int,
+        typeface: Typeface?,
+        align: Paint.Align,
+        spacing: Float = 0f
+    ) {
+        textPaint.textSize = size
+        textPaint.color = color
+        textPaint.textAlign = align
+        textPaint.typeface = typeface ?: Typeface.create("sans-serif", Typeface.NORMAL)
+        textPaint.letterSpacing = spacing
+        canvasDrawText(value, x, y)
+        textPaint.letterSpacing = 0f
+    }
+
+    // 为了在 drawText 之外保持 canvas 引用，改成成员 canvas 中转
+    private var currentCanvas: Canvas? = null
+
+    private fun canvasDrawText(value: String, x: Float, y: Float) {
+        currentCanvas?.drawText(value, x, y, textPaint)
+    }
+
+    private fun measure(value: String, size: Float, typeface: Typeface?): Float {
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        p.textSize = size
+        p.typeface = typeface ?: Typeface.create("sans-serif", Typeface.NORMAL)
+        return p.measureText(value)
+    }
+
+    private fun drawTag(canvas: Canvas, tag: String, x: Float, cy: Float, color: Int) {
+        drawText(tag, x, cy + 4.5f, 11f, color, typeMedium, Paint.Align.LEFT)
+    }
+
+    private fun drawLowBeamIcon(canvas: Canvas, cx: Float, cy: Float, color: Int) {
+        subtlePaint.color = color
+        subtlePaint.strokeWidth = 1.6f
+        path.reset()
+        path.moveTo(cx - 7f, cy - 2f)
+        path.lineTo(cx + 4f, cy - 6f)
+        path.lineTo(cx + 4f, cy + 4f)
+        path.lineTo(cx - 7f, cy + 2f)
+        path.close()
+        canvas.drawPath(path, subtlePaint)
+        for (i in 0..2) {
+            val y = cy - 4f + i * 4f
+            canvas.drawLine(cx + 7f, y, cx + 12f, y + 1f, subtlePaint)
+        }
+    }
+
+    private fun drawSignalBars(canvas: Canvas, rightX: Float, cy: Float, count: Int, color: Int) {
+        fill.color = color
+        for (i in 0 until count) {
+            val h = 4f + i * 3f
+            val x = rightX - (count - 1 - i) * 5f
+            rect.set(x, cy + 6f - h, x + 2.6f, cy + 6f)
+            canvas.drawRoundRect(rect, 1.3f, 1.3f, fill)
+        }
+    }
+
+    private fun drawBatteryIcon(
+        canvas: Canvas,
+        x: Float,
+        y: Float,
+        w: Float,
+        h: Float,
+        ratio: Float,
+        color: Int
+    ) {
+        subtlePaint.color = color
+        subtlePaint.strokeWidth = 1.3f
+        rect.set(x, y, x + w, y + h)
+        canvas.drawRoundRect(rect, 3f, 3f, subtlePaint)
+        fill.color = color
+        rect.set(x + w + 1.5f, y + h * 0.28f, x + w + 4f, y + h * 0.72f)
+        canvas.drawRoundRect(rect, 1f, 1f, fill)
+        val innerW = (w - 4f) * ratio.coerceIn(0f, 1f)
+        if (innerW > 0.5f) {
+            rect.set(x + 2f, y + 2f, x + 2f + innerW, y + h - 2f)
+            canvas.drawRoundRect(rect, 1.5f, 1.5f, fill)
+        }
+    }
+
+    private fun formatPower(powerKw: Float, unit: DashState.PowerUnit): Pair<String, String> {
+        return when (unit) {
+            DashState.PowerUnit.WATT -> {
+                val w = (powerKw * 1000f).coerceAtLeast(0f)
+                Pair(String.format(Locale.US, "%.0f", w), "W")
+            }
+            DashState.PowerUnit.KILOWATT -> Pair(String.format(Locale.US, "%.1f", powerKw.coerceAtLeast(0f)), "kW")
+            else -> {
+                val kw = powerKw.coerceAtLeast(0f)
+                if (kw >= 10f) Pair(String.format(Locale.US, "%.0f", kw * 1000f), "W")
+                else Pair(String.format(Locale.US, "%.1f", kw), "kW")
+            }
+        }
+    }
+
+    private fun formatDuration(minutes: Int): String {
+        val m = minutes.coerceAtLeast(0)
+        val h = m / 60
+        val r = m % 60
+        return if (h > 0) "${h}h ${r}min" else "${r} min"
+    }
+
+    private fun accentColor(state: DashState): Int {
+        return when (state.ambient) {
+            DashState.Ambient.TRACK -> COL_ORANGE
+            DashState.Ambient.BLAZE_RED -> Color.rgb(255, 72, 60)
+            DashState.Ambient.MINT_BLUE -> Color.rgb(56, 220, 204)
+            DashState.Ambient.AURORA_GREEN -> Color.rgb(64, 224, 120)
+            DashState.Ambient.OFF -> COL_ORANGE
+        }
     }
 
     private fun brightnessIndex(v: Int): Int {
+        val steps = intArrayOf(25, 40, 60, 80, 100)
         var best = 0
         var diff = Int.MAX_VALUE
-        for (i in BRIGHTNESS.indices) {
-            val d = abs(BRIGHTNESS[i] - v)
-            if (d < diff) {
-                diff = d
-                best = i
-            }
+        for (i in steps.indices) {
+            val d = abs(steps[i] - v)
+            if (d < diff) { diff = d; best = i }
         }
         return best
     }
 
     private fun nitroDelayIndex(v: Float): Int {
+        val steps = floatArrayOf(0.0f, 0.5f, 1.0f, 1.5f, 2.0f)
         var best = 0
         var diff = Float.MAX_VALUE
-        for (i in NITRO_DELAYS.indices) {
-            val d = abs(NITRO_DELAYS[i] - v)
-            if (d < diff) {
-                diff = d
-                best = i
-            }
+        for (i in steps.indices) {
+            val d = abs(steps[i] - v)
+            if (d < diff) { diff = d; best = i }
         }
         return best
+    }
+
+    private fun withAlpha(color: Int, alpha: Int): Int =
+        Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
+
+    private fun blend(c1: Int, c2: Int, t: Float): Int {
+        val a = t.coerceIn(0f, 1f)
+        return Color.rgb(
+            (Color.red(c1) * (1 - a) + Color.red(c2) * a).toInt(),
+            (Color.green(c1) * (1 - a) + Color.green(c2) * a).toInt(),
+            (Color.blue(c1) * (1 - a) + Color.blue(c2) * a).toInt()
+        )
+    }
+
+    private fun Float.roundToIntSafe(): Int = if (isNaN()) 0 else kotlin.math.round(this).toInt()
+
+    // 让 drawText 拿到当前 canvas：在每次 draw 进入时设置
+    init {
+        // no-op
+    }
+
+    // 覆盖式入口包装：设置 currentCanvas
+    fun render(canvas: Canvas, width: Int, height: Int, state: DashState) {
+        currentCanvas = canvas
+        draw(canvas, width, height, state)
+        currentCanvas = null
     }
 
     companion object {
         private const val BASE_W = 800f
         private const val BASE_H = 480f
 
-        // 颜色常量（统一用 Color.argb 定义）
-        private val COL_BG = Color.argb(255, 0, 0, 0)
-        private val COL_WHITE = Color.argb(255, 255, 255, 255)
-        private val COL_TEXT = Color.argb(255, 242, 244, 246)
-        private val COL_TEXT_SOFT = Color.argb(255, 214, 218, 224)
-        private val COL_TEXT_DIM = Color.argb(255, 140, 146, 154)
-        private val COL_ICON = Color.argb(255, 228, 232, 236)
-        private val COL_LINE = Color.argb(255, 43, 48, 54)
-        private val COL_LINE_DIM = Color.argb(255, 31, 35, 40)
-        private val COL_RED = Color.argb(255, 255, 59, 48)
-        private val COL_GREEN = Color.argb(255, 52, 210, 123)
-        private val COL_BLUE_BRIGHT = Color.argb(255, 76, 154, 255)
-        private val COL_BLUE_PILL = Color.argb(255, 47, 125, 246)
-        private val COL_CAPSULE_BG = Color.argb(255, 38, 43, 49)
-        private val COL_CAPSULE_TEXT = Color.argb(255, 195, 200, 206)
-        private val COL_ROW_BG = Color.argb(255, 16, 19, 23)
-        private val COL_ROW_BG_FOCUS = Color.argb(255, 21, 26, 33)
-        private val COL_ARC_TRACK = Color.argb(255, 58, 64, 72)
-        private val COL_TICK = Color.argb(255, 222, 226, 230)
-        private val COL_TAB_DIM = Color.argb(255, 138, 144, 153)
-
-        private val FONT_CONDENSED_BOLD: Typeface =
-            Typeface.create("sans-serif-condensed", Typeface.BOLD)
-
-        private val BRIGHTNESS = intArrayOf(25, 40, 60, 80, 100)
-        private val NITRO_DELAYS = floatArrayOf(0.0f, 0.5f, 1.0f, 1.5f, 2.0f)
-
-        // 弧形刻度几何（800×480 逻辑坐标）
-        private const val ARC_CX = 400f
-        private const val ARC_CY = 232f
-        private const val ARC_R = 222f
-        private const val ARC_LABEL_R = 246f
-        private const val ARC_HALF_SPAN = 34f
-        private const val ARC_MAX_SPEED = 50f
+        private val COL_BG = Color.rgb(0, 0, 0)
+        private val COL_WHITE = Color.rgb(246, 247, 249)
+        private val COL_TEXT_SOFT = Color.rgb(206, 211, 219)
+        private val COL_TEXT_DIM = Color.rgb(138, 144, 154)
+        private val COL_TEXT_FAINT = Color.rgb(96, 102, 112)
+        private val COL_LINE = Color.argb(22, 255, 255, 255)
+        private val COL_TRACK = Color.argb(28, 255, 255, 255)
+        private val COL_CARD = Color.argb(14, 255, 255, 255)
+        private val COL_CARD_FOCUS = Color.argb(24, 255, 255, 255)
+        private val COL_PILL = Color.argb(18, 255, 255, 255)
+        private val COL_GREEN = Color.rgb(68, 214, 130)
+        private val COL_ORANGE = Color.rgb(255, 106, 0)
     }
 }
